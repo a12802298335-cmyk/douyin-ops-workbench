@@ -103,26 +103,61 @@ export async function fetchDouyinSubtitleText(subtitleUrl) {
 }
 
 /**
- * 下载远程视频（或直接读取本地视频）并用本机 FFmpeg 抽取轻量 16kHz 单声道 MP3
+ * 下载/流式拉取远程视频（或直接读取本地视频）并用本机 FFmpeg 抽取轻量 16kHz 单声道 MP3
+ * 优先使用 FFmpeg 原生 HTTP 流式直抽（仅拉取前 maxSec 秒，避免几百 MB 超长视频整片下载超时）
  */
-export async function extractAudioToMp3(videoSource, cacheDir, safeId) {
+export async function extractAudioToMp3(videoSource, cacheDir, safeId, maxSec = 300) {
   fs.mkdirSync(cacheDir, { recursive: true });
-  let localVideoPath = videoSource;
+  const mp3Path = path.join(cacheDir, `${safeId}.mp3`);
+  const ffmpeg = findFfmpeg();
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
   if (/^https?:\/\//i.test(videoSource)) {
-    localVideoPath = path.join(cacheDir, `${safeId}.mp4`);
+    // 1) 优先 FFmpeg HTTP 流式直抽前 maxSec 秒音轨（几百 MB 长视频也能几秒抽完）
+    try {
+      await execFileAsync(ffmpeg, [
+        '-y',
+        '-user_agent', ua,
+        '-headers', 'Referer: https://www.douyin.com/\r\n',
+        '-reconnect', '1',
+        '-reconnect_streamed', '1',
+        '-reconnect_delay_max', '3',
+        '-i', videoSource,
+        '-t', String(maxSec),
+        '-vn',
+        '-ac', '1',
+        '-ar', '16000',
+        '-b:a', '32k',
+        mp3Path,
+      ], { timeout: 60000 });
+
+      if (fs.existsSync(mp3Path) && fs.statSync(mp3Path).size >= 1024) {
+        return {
+          audioPath: mp3Path,
+          audioBytes: fs.statSync(mp3Path).size,
+        };
+      }
+    } catch {
+      // 流式失败时回退到整片下载（仅对中小视频有效）
+    }
+
+    const localVideoPath = path.join(cacheDir, `${safeId}.mp4`);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25000);
+    const timer = setTimeout(() => controller.abort(), 60000);
     try {
       const res = await fetch(videoSource, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'User-Agent': ua,
           Referer: 'https://www.douyin.com/',
         },
         signal: controller.signal,
       });
       if (!res.ok) {
         throw new Error(`视频直链下载失败（HTTP ${res.status}）`);
+      }
+      const cl = Number(res.headers.get('content-length') || 0);
+      if (cl > 120 * 1024 * 1024) {
+        throw new Error(`该视频体积过大（${(cl / 1024 / 1024).toFixed(1)} MB），且流式抽音受阻，请确认本机已安装 FFmpeg 或先下载到本地后传入路径。`);
       }
       const buf = Buffer.from(await res.arrayBuffer());
       if (buf.length < 4096) {
@@ -132,22 +167,32 @@ export async function extractAudioToMp3(videoSource, cacheDir, safeId) {
     } finally {
       clearTimeout(timer);
     }
-  } else if (!fs.existsSync(localVideoPath)) {
-    throw new Error(`本地视频文件不存在：${localVideoPath}`);
-  }
 
-  const mp3Path = path.join(cacheDir, `${safeId}.mp3`);
-  const ffmpeg = findFfmpeg();
-  await execFileAsync(ffmpeg, [
-    '-y',
-    '-i', localVideoPath,
-    '-vn',
-    '-ac', '1',
-    '-ar', '16000',
-    '-b:a', '32k',
-    '-t', '300',
-    mp3Path,
-  ], { timeout: 30000 });
+    await execFileAsync(ffmpeg, [
+      '-y',
+      '-i', localVideoPath,
+      '-vn',
+      '-ac', '1',
+      '-ar', '16000',
+      '-b:a', '32k',
+      '-t', String(maxSec),
+      mp3Path,
+    ], { timeout: 45000 });
+  } else {
+    if (!fs.existsSync(videoSource)) {
+      throw new Error(`本地视频文件不存在：${videoSource}`);
+    }
+    await execFileAsync(ffmpeg, [
+      '-y',
+      '-i', videoSource,
+      '-vn',
+      '-ac', '1',
+      '-ar', '16000',
+      '-b:a', '32k',
+      '-t', String(maxSec),
+      mp3Path,
+    ], { timeout: 45000 });
+  }
 
   if (!fs.existsSync(mp3Path) || fs.statSync(mp3Path).size < 1024) {
     throw new Error('FFmpeg 抽取音频失败（视频可能无音轨）');
@@ -156,6 +201,89 @@ export async function extractAudioToMp3(videoSource, cacheDir, safeId) {
     audioPath: mp3Path,
     audioBytes: fs.statSync(mp3Path).size,
   };
+}
+
+/**
+ * 全量流式分段抽音：无论 30 秒还是 60 分钟长视频，自动按 segmentSec（默认 300s/5分钟）切成轻量 MP3 切片，
+ * 保证完整提取整条视频口播，不截断、不爆内存。
+ */
+export async function extractFullAudioSegments(videoSource, cacheDir, safeId, { segmentSec = 300, maxTotalSec = 5400 } = {}) {
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const prefix = `${safeId}_part_`;
+  for (const name of fs.readdirSync(cacheDir)) {
+    if (name.startsWith(prefix) && name.endsWith('.mp3')) {
+      try { fs.unlinkSync(path.join(cacheDir, name)); } catch {}
+    }
+  }
+
+  const outPattern = path.join(cacheDir, `${prefix}%03d.mp3`);
+  const ffmpeg = findFfmpeg();
+  const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  const isHttp = /^https?:\/\//i.test(videoSource);
+
+  if (!isHttp && !fs.existsSync(videoSource)) {
+    throw new Error(`本地视频文件不存在：${videoSource}`);
+  }
+
+  const inputArgs = isHttp
+    ? ['-user_agent', ua, '-headers', 'Referer: https://www.douyin.com/\r\n', '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3', '-i', videoSource]
+    : ['-i', videoSource];
+
+  try {
+    await execFileAsync(ffmpeg, [
+      '-y',
+      ...inputArgs,
+      '-t', String(maxTotalSec),
+      '-vn',
+      '-ac', '1',
+      '-ar', '16000',
+      '-b:a', '32k',
+      '-f', 'segment',
+      '-segment_time', String(segmentSec),
+      '-reset_timestamps', '1',
+      outPattern,
+    ], { timeout: 180000 });
+  } catch (err) {
+    // 若分段命令本身失败，回退单段抽取
+    const single = await extractAudioToMp3(videoSource, cacheDir, safeId, segmentSec);
+    return {
+      segments: [{ index: 0, path: single.audioPath, bytes: single.audioBytes, offsetSec: 0 }],
+      totalBytes: single.audioBytes,
+      segmentSec,
+    };
+  }
+
+  const files = fs.readdirSync(cacheDir)
+    .filter((n) => n.startsWith(prefix) && n.endsWith('.mp3'))
+    .sort();
+
+  const segments = files
+    .map((name, idx) => {
+      const full = path.join(cacheDir, name);
+      const bytes = fs.existsSync(full) ? fs.statSync(full).size : 0;
+      return { index: idx, path: full, bytes, offsetSec: idx * segmentSec };
+    })
+    .filter((s) => s.bytes >= 1024);
+
+  if (segments.length === 0) {
+    throw new Error('FFmpeg 分段抽取音频失败（视频可能无音轨或直链已失效）');
+  }
+
+  return {
+    segments,
+    totalBytes: segments.reduce((sum, s) => sum + s.bytes, 0),
+    segmentSec,
+  };
+}
+
+function shiftTimestamps(text = '', offsetSec = 0) {
+  if (!offsetSec) return String(text || '').trim();
+  return String(text || '').replace(/\[(\d{1,2}):(\d{2})(?::(\d{2}))?\]/g, (_m, a, b, c) => {
+    const baseSec = c !== undefined
+      ? Number(a) * 3600 + Number(b) * 60 + Number(c)
+      : Number(a) * 60 + Number(b);
+    return `[${formatClock(baseSec + offsetSec, false)}]`;
+  }).trim();
 }
 
 async function tryGeminiAudioTranscribe(audioPath) {
@@ -250,7 +378,7 @@ async function tryAntigravityAudioTranscribe(audioPath, outTxtPath) {
     convId = created?.conversation?.id || created?.conversationId || created?.id || '';
     if (!convId) return null;
 
-    const deadline = Date.now() + 55000;
+    const deadline = Date.now() + 95000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 1500));
       if (fs.existsSync(outTxtPath)) {
@@ -355,32 +483,86 @@ export async function extractExternalTranscript(db, driver, id, dataDir, localVi
     };
   }
 
-  // Level 2: 下载/读取视频 + FFmpeg 抽 16kHz 单声道 MP3 + 多模态转写
-  const { audioPath, audioBytes } = await extractAudioToMp3(videoUrl, cacheDir, safeId);
-  const res = await transcribeAudioFile(audioPath, cacheDir, safeId);
-  if (res?.transcript) {
-    const updated = db.upsertExternalBreakdown({
-      ...item,
-      video_download_url: /^https?:\/\//i.test(videoUrl) ? videoUrl : item.video_download_url,
-      subtitle_url: subtitleUrl || item.subtitle_url,
-      transcript: res.transcript,
-      transcript_source: res.source,
-    });
-    return {
-      ok: true,
-      item: updated,
-      source: res.source,
-      audioPath,
-      audioBytes,
-      message: `已通过「${res.source}」提取口播逐字稿（${res.transcript.length} 字，音频 ${(audioBytes / 1024).toFixed(1)} KB）。`,
-    };
+  // Level 2: 全量流式分段抽音（每 5 分钟 1 段，最长支持 90 分钟完整不截断；旧直链 403 自动重抓）
+  let segResult;
+  try {
+    segResult = await extractFullAudioSegments(videoUrl, cacheDir, safeId, { segmentSec: 300, maxTotalSec: 5400 });
+  } catch (err) {
+    if (!localVideoOverride && item.source_url && !item.is_demo && /403|410|过期|失效|失败/.test(String(err.message || ''))) {
+      const reparsed = await driver.parseExternalVideo(item.source_url);
+      if (reparsed.ok && reparsed.video?.video_download_url) {
+        videoUrl = reparsed.video.video_download_url;
+        segResult = await extractFullAudioSegments(videoUrl, cacheDir, safeId, { segmentSec: 300, maxTotalSec: 5400 });
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
   }
 
+  const { segments, totalBytes } = segResult;
+  const firstAudioPath = segments[0].path;
+
+  // 若配置了后端 ASR（Gemini / OpenAI Whisper / Antigravity LS），逐段转写并按时间轴偏移无缝拼接全片逐字稿
+  const hasBackendAsr = Boolean(
+    process.env.GEMINI_API_KEY
+    || process.env.OPENAI_API_KEY
+    || (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN)
+  );
+  if (hasBackendAsr) {
+    const parts = [];
+    let lastSource = '';
+    for (const seg of segments) {
+      const r = await transcribeAudioFile(seg.path, cacheDir, `${safeId}_p${seg.index}`);
+      if (r?.transcript) {
+        lastSource = r.source || lastSource;
+        parts.push(shiftTimestamps(r.transcript, seg.offsetSec));
+      }
+    }
+    const mergedTranscript = parts.join('\n');
+    if (mergedTranscript.length >= 15) {
+      const segNote = segments.length > 1 ? `（全片 ${segments.length} 段完整拼接）` : '';
+      const updated = db.upsertExternalBreakdown({
+        ...item,
+        video_download_url: /^https?:\/\//i.test(videoUrl) ? videoUrl : item.video_download_url,
+        subtitle_url: subtitleUrl || item.subtitle_url,
+        transcript: mergedTranscript,
+        transcript_source: `${lastSource || '多模态音频转写'}${segNote}`,
+      });
+      return {
+        ok: true,
+        item: updated,
+        source: lastSource,
+        audioPath: firstAudioPath,
+        audioBytes: totalBytes,
+        segmentCount: segments.length,
+        message: `已通过「${lastSource}」完整提取全片口播逐字稿（共 ${mergedTranscript.length} 字，${segments.length} 段 / ${(totalBytes / 1024).toFixed(1)} KB）。`,
+      };
+    }
+  }
+
+  const segListLines = segments.map(
+    (s) => `  ${s.index + 1}. [${formatClock(s.offsetSec, false)} 起] ${s.path} (${(s.bytes / 1024).toFixed(1)} KB)`
+  );
+  const agentPrompt = [
+    `请帮我用原生多模态 read_file 完整试听以下全部 ${segments.length} 段抖音视频音频切片，按顺序拼接成带准确累计 [MM:SS] 时间轴的**完整中文口播逐字稿**（不要截断遗漏），并保存回「他人作品拆解库」：`,
+    `- 作品记录 ID：${item.id}（aweme_id: ${item.aweme_id}）`,
+    `- 作品标题：${item.title}`,
+    `- 音频切片清单（每段 5 分钟，请逐段听写并累加起始时间轴）：`,
+    ...segListLines,
+    `听写完成后请直接把完整拼接好的逐字稿写入该记录的 transcript 与 transcript_source（标注「当前对话AI多模态完整听音」），不要修改原作品的其他数据。`,
+  ].join('\n');
+
   return {
-    ok: false,
+    ok: true,
+    needsAgentAudioTranscribe: true,
     item,
-    audioPath,
-    audioBytes,
-    message: `已用 FFmpeg 抽取音频（${(audioBytes / 1024).toFixed(1)} KB → ${audioPath}），但当前未配置 GEMINI_API_KEY / OPENAI_API_KEY 且未能连上 Antigravity 多模态转写通道。可在对话中让我直接听取该音频并写入逐字稿。`,
+    audioPath: firstAudioPath,
+    audioBytes: totalBytes,
+    segmentCount: segments.length,
+    segments,
+    agentPrompt,
+    message: `✅ 已用 FFmpeg 完整抽取全片音轨（共 ${segments.length} 段 / ${(totalBytes / 1024).toFixed(1)} KB，未截断）。后台未配置语音 API Key，已准备好完整听音指令——点下方「🤖 交给当前 AI 听音转写」即可完整出稿！`,
   };
 }

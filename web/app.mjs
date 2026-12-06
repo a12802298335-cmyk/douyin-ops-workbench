@@ -11,6 +11,7 @@ const state = {
   toast: '',
   precheckResult: null,
   generatedPlan: null,
+  pendingAudioTasks: {},
   topicForm: {
     id: null,
     source: '工作台新建',
@@ -588,6 +589,18 @@ function renderExternalBreakdowns() {
                 赞 <strong>${fmtNum(item.digg_count)}</strong> · 藏 <strong>${fmtNum(item.collect_count)}</strong> · 评 <strong>${fmtNum(item.comment_count)}</strong> · 转 <strong>${fmtNum(item.share_count)}</strong>
                 ${item.auto_metrics?.engagementTag ? ` · <span class="badge-niche">${esc(item.auto_metrics.engagementTag)}</span>` : ''}
               </div>
+              ${state.pendingAudioTasks[item.id] ? `
+                <div class="media-qa-box" style="margin-top:8px;">
+                  <div class="qa-head" style="margin-bottom:4px;">
+                    <strong>🎙️ 全片音频已就绪（${state.pendingAudioTasks[item.id].segmentCount || 1} 段 · ${(state.pendingAudioTasks[item.id].audioBytes / 1024).toFixed(1)} KB）· 免 API Key 完整听音</strong>
+                    <div class="btn-group">
+                      ${state.canSendMessage ? `<button type="button" class="btn btn-xs btn-primary" data-send-audio-agent="${item.id}">🤖 交给当前 AI 完整听音转写</button>` : ''}
+                      <button type="button" class="btn btn-xs" data-copy-audio-prompt="${item.id}">📋 复制完整听音指令</button>
+                    </div>
+                  </div>
+                  <div class="muted">首段音频：${esc(state.pendingAudioTasks[item.id].audioPath)}（点击按钮后，当前对话 AI 会逐段听写并拼接完整逐字稿写回此卡片）</div>
+                </div>
+              ` : ''}
               ${item.transcript ? `
                 <details class="transcript-box" open>
                   <summary>
@@ -1020,10 +1033,54 @@ function bindEvents() {
   });
 
   document.querySelectorAll('[data-extract-transcript]').forEach((el) => {
-    el.addEventListener('click', () => {
-      runAction('正在提取口播逐字稿（优先抖音官方字幕轨 → FFmpeg 抽音多模态转写）...', 'extract_external_transcript', {
-        id: Number(el.dataset.extractTranscript),
-      });
+    el.addEventListener('click', async () => {
+      const id = Number(el.dataset.extractTranscript);
+      const res = await runAction('正在提取口播逐字稿（优先抖音官方字幕轨 → FFmpeg 流式抽音）...', 'extract_external_transcript', { id });
+      if (res?.result?.needsAgentAudioTranscribe && res.result.agentPrompt) {
+        state.pendingAudioTasks[id] = {
+          audioPath: res.result.audioPath,
+          audioBytes: res.result.audioBytes || 0,
+          segmentCount: res.result.segmentCount || 1,
+          agentPrompt: res.result.agentPrompt,
+        };
+        render();
+        if (state.canSendMessage && mcpApp) {
+          try {
+            await mcpApp.sendMessage({ role: 'user', content: [{ type: 'text', text: res.result.agentPrompt }] });
+            showToast('✅ 已自动把音频交给当前对话 AI 免费听写，请看主对话区，完成后刷新卡片即可看到逐字稿！');
+          } catch {
+            showToast('音频已抽取完成，请点卡片下方「🤖 交给当前 AI 听音转写」或「📋 复制听音指令」。');
+          }
+        }
+      } else if (res?.result?.ok) {
+        delete state.pendingAudioTasks[id];
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-send-audio-agent]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const id = Number(el.dataset.sendAudioAgent);
+      const task = state.pendingAudioTasks[id];
+      if (!task?.agentPrompt || !mcpApp) return;
+      try {
+        await mcpApp.sendMessage({ role: 'user', content: [{ type: 'text', text: task.agentPrompt }] });
+        showToast('✅ 已发送给当前对话 AI 听音转写，请查看主对话区！');
+      } catch {
+        const ok = await copyTextSafe(task.agentPrompt);
+        showToast(ok ? '已复制听音指令，直接粘贴到对话区发送即可免费听写！' : '发送失败，请点「📋 复制听音指令」。');
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-copy-audio-prompt]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const id = Number(el.dataset.copyAudioPrompt);
+      const task = state.pendingAudioTasks[id];
+      if (!task?.agentPrompt) return;
+      const ok = await copyTextSafe(task.agentPrompt);
+      showToast(ok ? '✅ 已复制免 Key 听音指令，粘贴到任意 AI 对话窗口发送即可！' : '复制失败，请稍后重试。');
     });
   });
 
