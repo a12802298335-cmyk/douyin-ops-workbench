@@ -1,0 +1,40 @@
+{
+  "name": "douyin-ops-workbench",
+  "version": "1.0.0",
+  "description": "抖音 AI 工具/科普/资讯赛道全链路开源运营工作台（MCP App 左侧工作台 + 19 个多 Agent 通用 MCP 工具 + 本地 SQLite 复盘仓）",
+  "license": "MIT",
+  "keywords": [
+    "douyin",
+    "mcp",
+    "mcp-app",
+    "ai-agent",
+    "playwright",
+    "sqlite",
+    "creator-tools"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "type": "module",
+  "main": "src/server.mjs",
+  "bin": {
+    "douyin-ops": "src/server.mjs",
+    "douyin-ops-install": "installer/install.mjs"
+  },
+  "scripts": {
+    "build:web": "node scripts/build-web.mjs",
+    "start": "node src/server.mjs",
+    "web": "node src/server.mjs --web-only",
+    "install:agy": "node installer/install.mjs --target antigravity",
+    "test:smoke": "node scripts/smoke-test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "playwright-core": "^1.52.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.2"
+  }
+}

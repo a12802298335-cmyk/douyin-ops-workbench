@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Local private runtime data (SQLite DB, cookies, Douyin browser profile, auth meta, media cache)
+data/
+videos/
+
+# Auto-generated machine-specific installer snippets
+installer/claude-code-install.txt
+installer/codex-mcp-snippet.toml
+installer/cursor-mcp-snippet.json
+installer/dsh-mcp-snippet.json
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
